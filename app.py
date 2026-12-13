@@ -17,7 +17,7 @@ from pypdf import PdfReader
 from docx import Document as DocxDocument
 from pptx import Presentation
 from rank_bm25 import BM25Okapi
-from sentence_transformers import SentenceTransformer
+from fastembed import TextEmbedding
 from sklearn.metrics import ndcg_score
 
 try:
@@ -51,8 +51,10 @@ h1,h2,h3{font-family:'Space Grotesk',sans-serif;letter-spacing:-.035em}
 </div>
 """, unsafe_allow_html=True)
 
-DEFAULT_MODEL = os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
-MAX_FILE_MB = int(os.getenv("MAX_FILE_MB", "80"))
+DEFAULT_MODEL = os.getenv("EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5")
+MAX_FILE_MB = int(os.getenv("MAX_FILE_MB", "20"))
+MAX_TOTAL_UPLOAD_MB = int(os.getenv("MAX_TOTAL_UPLOAD_MB", "40"))
+MAX_CHUNKS = int(os.getenv("MAX_CHUNKS", "5000"))
 SUPPORTED = {".pdf", ".docx", ".pptx", ".txt", ".md", ".csv", ".xlsx", ".json"}
 
 def clean_text(text: str) -> str:
@@ -156,7 +158,7 @@ def make_chunks(records: list[dict[str, Any]], filename: str, chunk_size: int, o
 
 @st.cache_resource(show_spinner="Loading embedding model…")
 def load_embedder(model_name: str):
-    return SentenceTransformer(model_name)
+    return TextEmbedding(model_name=model_name, threads=1)
 
 def tokenize(text: str) -> list[str]:
     return re.findall(r"[a-z0-9_]+", text.lower())
@@ -164,7 +166,9 @@ def tokenize(text: str) -> list[str]:
 def build_index(chunks: list[dict[str, Any]], model_name: str):
     embedder = load_embedder(model_name)
     texts = [c["text"] for c in chunks]
-    vectors = embedder.encode(texts, batch_size=32, show_progress_bar=False, normalize_embeddings=True, convert_to_numpy=True).astype("float32")
+    vectors = np.asarray(list(embedder.embed(texts, batch_size=8, parallel=1)), dtype="float32")
+    norms = np.linalg.norm(vectors, axis=1, keepdims=True)
+    vectors = vectors / np.maximum(norms, 1e-12)
     if faiss is not None:
         index = faiss.IndexFlatIP(vectors.shape[1])
         index.add(vectors)
@@ -176,7 +180,8 @@ def build_index(chunks: list[dict[str, Any]], model_name: str):
 
 def hybrid_search(index: dict[str, Any], query: str, top_k: int, alpha: float, candidate_k: int):
     chunks = index["chunks"]
-    qv = index["embedder"].encode([query], normalize_embeddings=True, convert_to_numpy=True).astype("float32")
+    qv = np.asarray(list(index["embedder"].embed([query], batch_size=1, parallel=1)), dtype="float32")
+    qv /= np.maximum(np.linalg.norm(qv, axis=1, keepdims=True), 1e-12)
     if index["dense"]["kind"] == "faiss":
         dense_scores, dense_ids = index["dense"]["index"].search(qv, min(candidate_k, len(chunks)))
         dense_rank = {int(i): rank for rank, i in enumerate(dense_ids[0]) if i >= 0}
@@ -273,6 +278,9 @@ with tab_ingest:
         st.caption(f"Supported: {', '.join(sorted(SUPPORTED))} · Maximum {MAX_FILE_MB} MB per file")
     if build:
         try:
+            total_upload_mb = sum(f.size for f in uploaded) / (1024 * 1024)
+            if total_upload_mb > MAX_TOTAL_UPLOAD_MB:
+                raise ValueError(f"Combined upload is {total_upload_mb:.1f} MB; this hosted demo allows {MAX_TOTAL_UPLOAD_MB} MB per indexing run.")
             with st.spinner("Extracting, chunking and indexing documents…"):
                 all_chunks = []
                 file_stats = []
@@ -282,6 +290,10 @@ with tab_ingest:
                         continue
                     records = extract_file(f.name, f.getvalue())
                     chunks = make_chunks(records, f.name, chunk_size, overlap)
+                    remaining = MAX_CHUNKS - len(all_chunks)
+                    if len(chunks) > remaining:
+                        chunks = chunks[:max(0, remaining)]
+                        st.warning(f"Chunk limit reached; only {len(chunks)} chunks from {f.name} were indexed.")
                     all_chunks.extend(chunks)
                     file_stats.append({"file": f.name, "bytes": f.size, "extracted_units": len(records), "chunks": len(chunks)})
                 if not all_chunks:
