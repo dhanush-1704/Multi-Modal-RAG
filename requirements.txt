@@ -1,3 +1,4 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
 streamlit>=1.40,<2
 pypdf>=5.0
 python-docx>=1.1
